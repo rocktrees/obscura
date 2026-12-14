@@ -1621,13 +1621,23 @@ async fn run_fetch(
     }
 
     match timeout(
-        Duration::from_secs(timeout_secs),
+        Duration::from_secs(timeout_secs.saturating_add(1)),
         page.navigate_with_wait(url_str, wait_condition),
     )
     .await
     {
-        Ok(result) => {
-            result.map_err(|e| anyhow::anyhow!("Failed to navigate to {}: {}", url_str, operator_network_error(e)))?
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let msg = operator_network_error(e);
+            if msg.contains("received HTML retained")
+                && (dump_specified || selector.is_some())
+            {
+                if !quiet {
+                    eprintln!("Warning: {} (dumping retained DOM)", msg);
+                }
+            } else {
+                anyhow::bail!("Failed to navigate to {}: {}", url_str, msg);
+            }
         }
         Err(_) => anyhow::bail!(
             "Timed out navigating to {} after {}s",

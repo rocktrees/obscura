@@ -2156,7 +2156,7 @@ impl Page {
         }
     }
 
-    async fn fetch_stylesheets(&mut self) -> Vec<(AuthorStylesheetTarget, String, bool, String)> {
+    async fn fetch_stylesheets(&mut self, deadline: tokio::time::Instant) -> Vec<(AuthorStylesheetTarget, String, bool, String)> {
         let (all_links, inline_imports) = match &self.js {
             Some(js) => js
                 .with_dom(|dom| {
@@ -2234,7 +2234,9 @@ impl Page {
 
         let mut sheets = std::collections::HashMap::new();
         let mut aliases = std::collections::HashMap::new();
-        while !pending.is_empty() {
+        let css_cap_ms = if cfg!(feature = "render") { 3_500 } else { 2_000 };
+        let css_deadline = deadline.min(tokio::time::Instant::now() + tokio::time::Duration::from_millis(css_cap_ms));
+        while !pending.is_empty() && tokio::time::Instant::now() < css_deadline {
             let batch = std::mem::take(&mut pending);
             let client = self.http_client.clone();
             #[cfg(feature = "stealth")]
@@ -2242,48 +2244,49 @@ impl Page {
             let callbacks = self.callbacks.clone();
             let initiator = document_url.clone();
             use futures::StreamExt as _;
-            let results: Vec<_> =
-                futures::stream::iter(batch.into_iter().map(|(key, requested_url, depth)| {
-                    let client = client.clone();
-                    #[cfg(feature = "stealth")]
-                    let stealth_client = stealth_client.clone();
-                    let callbacks = callbacks.clone();
-                    let initiator = initiator.clone();
-                    async move {
-                        let request =
-                            ResourceRequest::subresource(ResourceType::Stylesheet, &initiator);
+            let mut stream = futures::stream::iter(batch.into_iter().map(|(key, requested_url, depth)| {
+                let client = client.clone();
+                #[cfg(feature = "stealth")]
+                let stealth_client = stealth_client.clone();
+                let callbacks = callbacks.clone();
+                let initiator = initiator.clone();
+                async move {
+                    let request =
+                        ResourceRequest::subresource(ResourceType::Stylesheet, &initiator);
+                    let remaining = css_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let per_sheet = remaining.min(tokio::time::Duration::from_millis(2_000));
+                    let fut = async {
                         #[cfg(feature = "stealth")]
-                        let result = if let Some(stealth_client) = stealth_client {
-                            stealth_client
+                        if let Some(stealth_client) = stealth_client {
+                            return stealth_client
                                 .fetch_resource_with_callbacks(
                                     &requested_url,
                                     request,
                                     Some(&callbacks),
                                 )
-                                .await
-                        } else {
-                            client
-                                .fetch_resource_with_callbacks(
-                                    &requested_url,
-                                    request,
-                                    Some(&callbacks),
-                                )
-                                .await
-                        };
-                        #[cfg(not(feature = "stealth"))]
-                        let result = client
+                                .await;
+                        }
+                        client
                             .fetch_resource_with_callbacks(
                                 &requested_url,
                                 request,
                                 Some(&callbacks),
                             )
-                            .await;
-                        (key, requested_url, depth, result)
-                    }
-                }))
-                .buffered(16)
-                .collect()
-                .await;
+                            .await
+                    };
+                    let result: Result<obscura_net::Response, String> = match tokio::time::timeout(per_sheet, fut).await {
+                        Ok(Ok(res)) => Ok(res),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err(format!("timed out after {}ms", per_sheet.as_millis())),
+                    };
+                    (key, requested_url, depth, result)
+                }
+            }))
+            .buffer_unordered(16);
+            let mut results = Vec::new();
+            while let Ok(Some(item)) = tokio::time::timeout_at(css_deadline, stream.next()).await {
+                results.push(item);
+            }
 
             for (key, requested_url, depth, result) in results {
                 let response = match result {
@@ -2499,8 +2502,15 @@ impl Page {
         // the remaining time so `--timeout N` bounds script execution too (#1696).
         let script_started_at = tokio::time::Instant::now();
         let script_budget = std::time::Duration::from_millis(script_deadline_ms);
-        let script_budget = navigation_deadline.map_or(script_budget, |nav_deadline|
-            script_budget.min(nav_deadline.saturating_duration_since(script_started_at)));
+        let script_budget = navigation_deadline.map_or(script_budget, |nav_deadline| {
+            let remaining = nav_deadline.saturating_duration_since(script_started_at);
+            let margin = if remaining > std::time::Duration::from_millis(2_000) {
+                std::time::Duration::from_millis(1_000)
+            } else {
+                std::time::Duration::ZERO
+            };
+            script_budget.min(remaining.saturating_sub(margin))
+        });
         let script_deadline_ms = script_budget.as_millis() as u64;
         let script_deadline = script_started_at + script_budget;
 
@@ -2699,16 +2709,22 @@ impl Page {
         }
 
         let client = self.http_client.clone();
+        #[cfg(feature = "stealth")]
+        let stealth_client = self.stealth_client.clone();
         let page_callbacks = self.callbacks.clone();
         let script_initiator = self
             .url
             .clone()
             .unwrap_or_else(|| Url::parse("about:blank").unwrap());
+        let fetch_deadline = script_deadline
+            .min(tokio::time::Instant::now() + tokio::time::Duration::from_millis(7_000));
         let page = &*self;
         let fetch_futures: Vec<_> = fetch_tasks
             .iter()
             .map(|(idx, url)| {
                 let client = client.clone();
+                #[cfg(feature = "stealth")]
+                let stealth_client = stealth_client.clone();
                 let cbs = page_callbacks.clone();
                 let initiator = script_initiator.clone();
                 let url = url.clone();
@@ -2755,13 +2771,27 @@ impl Page {
                         return Some((idx, url, Ok((None, resp)), None));
                     }
                     let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
-                    match client
-                        .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
-                        .await
-                    {
-                        Ok(resp) => Some((idx, url, Ok((None, resp)), None)),
-                        Err(e) => {
+                    let remaining = fetch_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let per_script = remaining.min(tokio::time::Duration::from_millis(4_000));
+                    let fut = async {
+                        #[cfg(feature = "stealth")]
+                        if let Some(stealth_client) = stealth_client {
+                            return stealth_client
+                                .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
+                                .await;
+                        }
+                        client
+                            .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
+                            .await
+                    };
+                    match tokio::time::timeout(per_script, fut).await {
+                        Ok(Ok(resp)) => Some((idx, url, Ok((None, resp)), None)),
+                        Ok(Err(e)) => {
                             tracing::warn!("Failed to fetch script {}: {}", url, e);
+                            None
+                        }
+                        Err(_) => {
+                            tracing::warn!("Timed out fetching script {}: {}ms", url, per_script.as_millis());
                             None
                         }
                     }
@@ -2775,21 +2805,23 @@ impl Page {
         // 16 is well above the per-host pool ceiling most browsers use
         // and matches what real Chrome does for a given origin.
         use futures::StreamExt as _;
-        let fetch_stream = futures::stream::iter(fetch_futures).buffer_unordered(16);
-        let fetch_results = match tokio::time::timeout_at(
-            script_deadline,
-            fetch_stream.collect::<Vec<_>>(),
-        )
-        .await
-        {
-            Ok(results) => results,
-            Err(_) => {
-                tracing::warn!(
-                    "execute_scripts: fetch deadline reached, some scripts may not have loaded"
-                );
-                Vec::new()
+        let mut fetch_stream = futures::stream::iter(fetch_futures).buffer_unordered(16);
+        let mut fetch_results = Vec::with_capacity(fetch_tasks.len());
+        loop {
+            match tokio::time::timeout_at(fetch_deadline, fetch_stream.next()).await {
+                Ok(Some(item)) => fetch_results.push(item),
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(
+                        "execute_scripts: fetch deadline reached with {}/{} scripts fetched",
+                        fetch_results.len(),
+                        fetch_tasks.len(),
+                    );
+                    break;
+                }
             }
-        };
+        }
+        drop(fetch_stream);
 
         let mut fetched: std::collections::HashMap<usize, (String, String, obscura_net::Response, bool)> =
             std::collections::HashMap::new();
@@ -3299,7 +3331,9 @@ impl Page {
 
     async fn finish_load_event(&mut self, script_deadline: tokio::time::Instant) {
         let Some(js) = &mut self.js else { return; };
-        let load_blockers_finished = Self::drive_load_delaying_scripts(js, script_deadline).await;
+        let load_deadline = script_deadline
+            .min(tokio::time::Instant::now() + tokio::time::Duration::from_millis(3_000));
+        let load_blockers_finished = Self::drive_load_delaying_scripts(js, load_deadline).await;
         if !load_blockers_finished {
             tracing::warn!("script deadline reached with load-delaying dynamic scripts still pending");
         }
@@ -4061,7 +4095,7 @@ impl Page {
         self.referrer = referrer.to_string();
         self.dom = Some(dom);
         self.init_js();
-        let author_stylesheets = self.fetch_stylesheets().await;
+        let author_stylesheets = self.fetch_stylesheets(deadline).await;
 
         // Install fetched CSS in native DOM state. Cross-origin bytes must not
         // become observable through a synthetic style element or page global.
